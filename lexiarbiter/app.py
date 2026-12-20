@@ -107,6 +107,7 @@ class MainWindow(QMainWindow):
         self.editor.selection_changed.connect(self._on_selection_changed)
         self.editor.selection_finished.connect(self._show_quick_label_popup)
         self.editor.annotation_clicked.connect(self._on_annotation_clicked)
+        self.editor.annotation_hovered.connect(self._on_annotation_hovered)
 
         self.file_panel = FilePanel()
         self.file_panel.file_open_requested.connect(self._handle_file_open_requested)
@@ -1030,6 +1031,9 @@ class MainWindow(QMainWindow):
     def _on_annotation_clicked(self, ann_id: str):
         if self.mode_handler.on_annotation_clicked(ann_id):
             return
+
+    def _on_annotation_hovered(self, ann_id: str):
+        self.mode_handler.on_annotation_hovered(ann_id or None)
 
     def _show_quick_label_popup(self, global_pos: QPoint):
         """滑鼠拖選結束時呼叫；在選取附近彈出緊湊水平的標籤選單。

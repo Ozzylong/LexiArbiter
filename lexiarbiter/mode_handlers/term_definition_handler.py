@@ -170,30 +170,14 @@ class TermDefinitionHandler(BaseModeHandler):
         ann = self.app.doc.find_annotation(ann_id)
         if not ann:
             return False
-            
-        if getattr(ann, "explanation_start", None) is not None and getattr(ann, "explanation_end", None) is not None:
-            color = self.app.prefs.ui.get("explanation_highlight_color", "#90CAF9")
-            self.app.editor.highlight_explanation(ann.explanation_start, ann.explanation_end, color)
-            
+
+        c_bound, c_broader = self._show_term_info(ann)
+
         popup = QWidget(self.app, Qt.Popup)
         popup.setObjectName("TermPopup")
         layout = QVBoxLayout(popup)
         layout.setContentsMargins(8, 8, 8, 8)
-        
-        c_bound = self.app.doc.concepts.get(ann.concept_id, "(無)") if getattr(ann, "concept_id", None) else "(無)"
-        c_broader = self.app.doc.concepts.get(ann.broader_concept_id, "(無)") if getattr(ann, "broader_concept_id", None) else "(無)"
-        
-        exp_text = "(無)"
-        if getattr(ann, "explanation_start", None) is not None and getattr(ann, "explanation_end", None) is not None:
-            raw_text = self.app.doc.text[ann.explanation_start:ann.explanation_end].replace("\r", " ").replace("\n", " ")
-            if len(raw_text) > 50:
-                exp_text = raw_text[:47] + "..."
-            else:
-                exp_text = raw_text
-                
-        status_msg = f"概念: {c_bound}  |  上位: {c_broader}  |  解釋: {exp_text}"
-        self.app.status.showMessage(status_msg, 0)
-        
+
         layout.addWidget(QLabel(f"<b>綁定概念：</b> {c_bound}"))
         layout.addWidget(QLabel(f"<b>上位概念：</b> {c_broader}"))
         
@@ -218,12 +202,49 @@ class TermDefinitionHandler(BaseModeHandler):
         def on_hide(e):
             self.app.editor.clear_explanation_highlight()
             self.app._refresh_status()
+            # 小卡開著時滑鼠事件被它攔走；關閉後讓滑鼠停留重新判斷，才會再顯示解釋段落
+            self.app.editor.reset_hover()
             if original_hide:
                 original_hide(e)
         popup.hideEvent = on_hide
-        
+
         popup.show()
         return True
+
+    def on_annotation_hovered(self, ann_id: Optional[str]) -> None:
+        """滑鼠移到標註上：與點擊相同，顯示解釋段落與狀態列資訊（不彈出概念小卡）；移開即清除。"""
+        if getattr(self.app, "_pending_term_info", None) or not self.app.doc:
+            return  # 新增 / 重新選取解釋的流程中，高亮由該流程自行管理
+        ann = self.app.doc.find_annotation(ann_id) if ann_id else None
+        if ann is None:
+            self.app.editor.clear_explanation_highlight()
+            # 還原狀態列：有選取時顯示選取預覽，否則顯示一般統計
+            self.app._on_selection_changed(*self.app.editor.storage_selection())
+            return
+        self._show_term_info(ann)
+
+    def _show_term_info(self, ann: Annotation) -> tuple[str, str]:
+        """高亮標註的解釋段落（沒有則清除），並在狀態列顯示概念與解釋。
+
+        點擊與滑鼠停留共用；回傳 (綁定概念, 上位概念) 名稱供點擊小卡使用。
+        """
+        has_expl = ann.explanation_start is not None and ann.explanation_end is not None
+        if has_expl:
+            color = self.app.prefs.ui.get("explanation_highlight_color", "#90CAF9")
+            self.app.editor.highlight_explanation(ann.explanation_start, ann.explanation_end, color)
+        else:
+            self.app.editor.clear_explanation_highlight()
+
+        c_bound = self.app.doc.concepts.get(ann.concept_id, "(無)") if ann.concept_id else "(無)"
+        c_broader = self.app.doc.concepts.get(ann.broader_concept_id, "(無)") if ann.broader_concept_id else "(無)"
+
+        exp_text = "(無)"
+        if has_expl:
+            raw_text = self.app.doc.text[ann.explanation_start:ann.explanation_end].replace("\r", " ").replace("\n", " ")
+            exp_text = raw_text[:47] + "..." if len(raw_text) > 50 else raw_text
+
+        self.app.status.showMessage(f"概念: {c_bound}  |  上位: {c_broader}  |  解釋: {exp_text}", 0)
+        return c_bound, c_broader
 
     def add_context_menu_actions(self, menu: QMenu, ann: Optional[Annotation], sel_start: int, sel_end: int):
         if ann is not None:

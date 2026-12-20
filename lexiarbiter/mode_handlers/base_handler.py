@@ -26,6 +26,13 @@ class BaseModeHandler:
         """
         return False
         
+    def on_annotation_hovered(self, ann_id: Optional[str]) -> None:
+        """
+        Override this to react when the mouse moves onto / off an annotation.
+        ann_id is None when the mouse is no longer over any annotation.
+        """
+        pass
+
     def handle_selection_finished(self, global_pos: QPoint) -> bool:
         """
         Override this to handle selection finished events (like popping up a custom dialog).

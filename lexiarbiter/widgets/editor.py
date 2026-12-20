@@ -125,6 +125,8 @@ class AnnotationEditor(QTextEdit):
     """
 
     annotation_clicked = Signal(str)  # annotation id
+    # 滑鼠停留的標註改變時 emit；參數為 annotation id，移出所有標註時為空字串
+    annotation_hovered = Signal(str)
     selection_changed = Signal(int, int)  # storage start, storage end
     # 滑鼠左鍵拖選結束、且選取範圍非空時 emit；參數為放開滑鼠的 global 座標，
     # 讓 host window 可以在原地附近彈出快速標註選單。
@@ -154,6 +156,10 @@ class AnnotationEditor(QTextEdit):
         self._pending_term_highlight: Optional[tuple[int, int, str]] = None
         # 最近一次重繪時偵測到的同群組衝突段（storage offset），供標示與滑鼠提示使用
         self._conflicts: list[tuple[int, int, str, list[str]]] = []
+        # 快取的標註 + 衝突 ExtraSelection，只在 refresh_highlights 重建
+        self._base_selections: list = []
+        # 滑鼠目前停留的標註 id（None = 不在任何標註上），變動時才 emit annotation_hovered
+        self._hover_ann_id: Optional[str] = None
 
         # 系統深 / 淺色主題切換時自動重繪。Qt 6.5+ 才有此 signal，
         # 舊版直接 fallback 到「重啟程式才生效」。
@@ -170,6 +176,7 @@ class AnnotationEditor(QTextEdit):
         self._doc = doc
         self._mode = mode
         self._prefs = prefs
+        self._hover_ann_id = None
 
         font = QFont(prefs.ui.get("font_family", default_ui_font()),
                      prefs.ui.get("font_size", 14))
@@ -222,6 +229,39 @@ class AnnotationEditor(QTextEdit):
             self._left_drag_active = True
         super().mousePressEvent(ev)
 
+    def mouseMoveEvent(self, ev):
+        super().mouseMoveEvent(ev)
+        # 拖選中不切換停留標註，避免解釋段落高亮干擾選取
+        if ev.buttons() == Qt.NoButton:
+            self._update_hover(ev.position().toPoint())
+
+    def _char_storage_pos_at(self, viewport_pos: QPoint) -> int:
+        """滑鼠所指字元的 storage offset。
+
+        cursorForPosition 回傳最近的字元「邊界」；滑鼠在邊界左側時實際指著前一個字，
+        不修正的話滑過字的右半邊就會被判成下一個字，標註邊緣的停留判斷會閃爍。
+        """
+        cursor = self.cursorForPosition(viewport_pos)
+        d_pos = cursor.position()
+        if d_pos > 0 and viewport_pos.x() < self.cursorRect(cursor).x():
+            d_pos -= 1
+        return self._omap.to_storage(d_pos)
+
+    def _update_hover(self, viewport_pos: Optional[QPoint]):
+        """依滑鼠位置更新停留中的標註；改變時 emit annotation_hovered。"""
+        ann_id: Optional[str] = None
+        if viewport_pos is not None and self._doc is not None and self._omap is not None:
+            anns = self._doc.annotations_at(self._char_storage_pos_at(viewport_pos))
+            if anns:
+                ann_id = anns[-1].id  # 與點擊相同：重疊時取最後一筆
+        if ann_id != self._hover_ann_id:
+            self._hover_ann_id = ann_id
+            self.annotation_hovered.emit(ann_id or "")
+
+    def reset_hover(self):
+        """忘記目前停留的標註，下次滑鼠移動會重新 emit（例如點擊小卡關閉、清掉高亮後）。"""
+        self._hover_ann_id = None
+
     def mouseReleaseEvent(self, ev):
         super().mouseReleaseEvent(ev)
         # 只在「左鍵放開」且本輪確實是從左鍵按下開始時觸發；右鍵 / 鍵盤選取都不算。
@@ -240,14 +280,17 @@ class AnnotationEditor(QTextEdit):
 
     # ------------------------------------------------------ highlight render
 
+    # 解釋段落 / 待確認術語屬於「疊加層」：切換時只重組疊加層，不重建全部標註格式
+    # （滑鼠移過標註就會切換解釋段落，數千筆標註時全部重建會明顯卡頓）。
+
     def highlight_explanation(self, start: int, end: int, color: str | QColor):
         self._expl_highlight = (start, end, color)
-        self.refresh_highlights()
+        self._apply_selections()
         self.viewport().update()
 
     def clear_explanation_highlight(self):
         self._expl_highlight = None
-        self.refresh_highlights()
+        self._apply_selections()
         self.viewport().update()
 
     def paintEvent(self, ev):
@@ -321,99 +364,89 @@ class AnnotationEditor(QTextEdit):
 
     def highlight_pending_term(self, start: int, end: int, color: str | QColor):
         self._pending_term_highlight = (start, end, color)
-        self.refresh_highlights()
+        self._apply_selections()
 
     def clear_pending_term_highlight(self):
         self._pending_term_highlight = None
-        self.refresh_highlights()
+        self._apply_selections()
 
     def refresh_highlights(self):
+        """標註資料或模式 / 主題改變時呼叫：重建全部標註與衝突標示，再套用。"""
         if self._doc is None or self._mode is None or self._omap is None:
             return
         try:
-            selections = []
-            
-            # 解釋段落：底色由 paintEvent 的實心色塊負責，這裡只設文字前景色 (放底層)
-            if self._expl_highlight:
-                start, end, color = self._expl_highlight
-                sel = QTextEdit.ExtraSelection()
-                cursor = self.textCursor()
-                d_start = self._omap.to_display(start)
-                d_end = self._omap.to_display(end)
-                cursor.setPosition(d_start)
-                cursor.setPosition(d_end, QTextCursor.KeepAnchor)
-                sel.cursor = cursor
-                fmt = QTextCharFormat()
-                if isinstance(color, QColor):
-                    bg_color = color
-                else:
-                    bg_color = _hex_to_qcolor(color, alpha=255)
-                if bg_color:
-                    fmt.setForeground(_text_color_for_bg(bg_color))
-                sel.format = fmt
-                selections.append(sel)
-                
-            # 繪製暫時的待確認術語高亮
-            if getattr(self, "_pending_term_highlight", None):
-                start, end, color = self._pending_term_highlight
-                sel = QTextEdit.ExtraSelection()
-                cursor = self.textCursor()
-                d_start = self._omap.to_display(start)
-                d_end = self._omap.to_display(end)
-                cursor.setPosition(d_start)
-                cursor.setPosition(d_end, QTextCursor.KeepAnchor)
-                sel.cursor = cursor
-                fmt = QTextCharFormat()
-                if isinstance(color, QColor):
-                    bg_color = color
-                else:
-                    bg_color = _hex_to_qcolor(color, alpha=255)
-                if bg_color:
-                    fmt.setBackground(bg_color)
-                    fmt.setForeground(_text_color_for_bg(bg_color))
-                sel.format = fmt
-                selections.append(sel)
-                
-            # 全部 label 都不認得的標註先畫、墊在最底層，避免其灰底蓋過重疊的正常標註
-            unknown_only = [a for a in self._doc.annotations if self._is_unknown_only(a)]
-            unknown_ids = {a.id for a in unknown_only}
-            ordered = unknown_only + [a for a in self._doc.annotations
-                                      if a.id not in unknown_ids]
-            for ann in ordered:
-                sel = QTextEdit.ExtraSelection()
-                cursor = self.textCursor()
-                d_start = self._omap.to_display(ann.start)
-                d_end = self._omap.to_display(ann.end)
-                cursor.setPosition(d_start)
-                cursor.setPosition(d_end, QTextCursor.KeepAnchor)
-                sel.cursor = cursor
-
-                fmt = QTextCharFormat()
-                self._apply_format_for_labels(fmt, ann)
-                sel.format = fmt
-                selections.append(sel)
-
-            # 同群組衝突段：紅色波浪底線疊在最上層，只改底線、不動底色，
-            # 讓人工檢查看得到衝突位置，同時保留底下標註原本的顏色
-            self._conflicts = detect_same_group_conflicts(self._doc.annotations)
-            conflict_color = QColor("#EF5350") if _is_dark_palette(self) else QColor("#D32F2F")
-            for s, e, _gid, _lids in self._conflicts:
-                sel = QTextEdit.ExtraSelection()
-                cursor = self.textCursor()
-                cursor.setPosition(self._omap.to_display(s))
-                cursor.setPosition(self._omap.to_display(e), QTextCursor.KeepAnchor)
-                sel.cursor = cursor
-                fmt = QTextCharFormat()
-                fmt.setUnderlineStyle(QTextCharFormat.WaveUnderline)
-                fmt.setUnderlineColor(conflict_color)
-                sel.format = fmt
-                selections.append(sel)
-            self.setExtraSelections(selections)
+            self._base_selections = self._build_base_selections()
         except Exception:
             # 高亮渲染失敗時清空顯示，避免整個 UI 崩潰
             log.error("refresh_highlights 發生例外，已清空高亮", exc_info=True)
+            self._base_selections = []
             self._conflicts = []
+        self._apply_selections()
+
+    def _apply_selections(self):
+        """疊加層（解釋段落、待確認術語）放底層，再接上快取的標註與衝突標示。"""
+        if self._doc is None or self._mode is None or self._omap is None:
+            return
+        try:
+            self.setExtraSelections(self._overlay_selections() + self._base_selections)
+        except Exception:
+            log.error("套用高亮發生例外，已清空高亮", exc_info=True)
             self.setExtraSelections([])
+
+    def _range_selection(self, start: int, end: int, fmt: QTextCharFormat):
+        """以 storage offset 範圍建立一個 ExtraSelection。"""
+        sel = QTextEdit.ExtraSelection()
+        cursor = self.textCursor()
+        cursor.setPosition(self._omap.to_display(start))
+        cursor.setPosition(self._omap.to_display(end), QTextCursor.KeepAnchor)
+        sel.cursor = cursor
+        sel.format = fmt
+        return sel
+
+    def _overlay_selections(self) -> list:
+        selections = []
+        # 解釋段落：底色由 paintEvent 的實心色塊負責，這裡只設文字前景色 (放底層)
+        if self._expl_highlight:
+            start, end, color = self._expl_highlight
+            fmt = QTextCharFormat()
+            bg_color = color if isinstance(color, QColor) else _hex_to_qcolor(color, alpha=255)
+            if bg_color:
+                fmt.setForeground(_text_color_for_bg(bg_color))
+            selections.append(self._range_selection(start, end, fmt))
+
+        # 繪製暫時的待確認術語高亮
+        if self._pending_term_highlight:
+            start, end, color = self._pending_term_highlight
+            fmt = QTextCharFormat()
+            bg_color = color if isinstance(color, QColor) else _hex_to_qcolor(color, alpha=255)
+            if bg_color:
+                fmt.setBackground(bg_color)
+                fmt.setForeground(_text_color_for_bg(bg_color))
+            selections.append(self._range_selection(start, end, fmt))
+        return selections
+
+    def _build_base_selections(self) -> list:
+        selections = []
+        # 全部 label 都不認得的標註先畫、墊在最底層，避免其灰底蓋過重疊的正常標註
+        unknown_only = [a for a in self._doc.annotations if self._is_unknown_only(a)]
+        unknown_ids = {a.id for a in unknown_only}
+        ordered = unknown_only + [a for a in self._doc.annotations
+                                  if a.id not in unknown_ids]
+        for ann in ordered:
+            fmt = QTextCharFormat()
+            self._apply_format_for_labels(fmt, ann)
+            selections.append(self._range_selection(ann.start, ann.end, fmt))
+
+        # 同群組衝突段：紅色波浪底線疊在最上層，只改底線、不動底色，
+        # 讓人工檢查看得到衝突位置，同時保留底下標註原本的顏色
+        self._conflicts = detect_same_group_conflicts(self._doc.annotations)
+        conflict_color = QColor("#EF5350") if _is_dark_palette(self) else QColor("#D32F2F")
+        for s, e, _gid, _lids in self._conflicts:
+            fmt = QTextCharFormat()
+            fmt.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+            fmt.setUnderlineColor(conflict_color)
+            selections.append(self._range_selection(s, e, fmt))
+        return selections
 
     # ------------------------------------------- 未知標籤 / 衝突（資料問題）標示
 
@@ -439,14 +472,23 @@ class AnnotationEditor(QTextEdit):
             return QColor(255, 255, 255, 40), QColor("#9E9E9E")
         return QColor(0, 0, 0, 22), QColor("#757575")
 
-    def _problem_tooltip(self, viewport_pos: QPoint) -> str:
-        """滑鼠所在位置的資料問題說明（未知標籤、同群組衝突）；無問題回傳空字串。"""
+    def _hover_tooltip(self, viewport_pos: QPoint) -> str:
+        """滑鼠所在位置的標註說明：各標註的 label，以及資料問題（未知標籤、同群組衝突）。
+
+        不在任何標註上時回傳空字串。
+        """
         if self._doc is None or self._omap is None or self._mode is None:
             return ""
-        d_pos = self.cursorForPosition(viewport_pos).position()
-        pos = self._omap.to_storage(d_pos)
+        pos = self._char_storage_pos_at(viewport_pos)
         lines: list[str] = []
         for ann in self._doc.annotations_at(pos):
+            known = []
+            for g in self._mode.groups:
+                lb = self._mode.label(g.id, ann.labels.get(g.id, ""))
+                if lb is not None:
+                    known.append(f"{g.name}：{lb.name}")
+            if known:
+                lines.append("　|　".join(known))
             unknown = self._unknown_labels(ann)
             if unknown:
                 parts = []
@@ -466,12 +508,14 @@ class AnnotationEditor(QTextEdit):
         return "\n".join(dict.fromkeys(lines))  # 去重並保留順序
 
     def viewportEvent(self, ev):
-        # ExtraSelection 上的 toolTip 不會被 QTextEdit 顯示，資料問題的說明在此自行處理
+        # ExtraSelection 上的 toolTip 不會被 QTextEdit 顯示，標註說明在此自行處理
         if ev.type() == QEvent.ToolTip:
-            tip = self._problem_tooltip(ev.pos())
+            tip = self._hover_tooltip(ev.pos())
             if tip:
                 QToolTip.showText(ev.globalPos(), tip, self.viewport())
                 return True
+        elif ev.type() == QEvent.Leave:
+            self._update_hover(None)
         return super().viewportEvent(ev)
 
     def _apply_format_for_labels(self, fmt: QTextCharFormat, ann: Annotation):
@@ -492,7 +536,6 @@ class AnnotationEditor(QTextEdit):
         bg_color: Optional[QColor] = None
         underline_style = QTextCharFormat.NoUnderline
         underline_color: Optional[QColor] = None
-        tooltip_parts: list[str] = []
 
         for g in self._mode.groups:
             lid = ann.labels.get(g.id)
@@ -501,7 +544,6 @@ class AnnotationEditor(QTextEdit):
             lb = g.label(lid)
             if lb is None:
                 continue
-            tooltip_parts.append(f"{g.name}：{lb.name}")
             color = _hex_to_qcolor(lb.color, alpha=bg_alpha)
             if color is not None and bg_color is None:
                 bg_color = color
@@ -542,8 +584,6 @@ class AnnotationEditor(QTextEdit):
             fmt.setUnderlineStyle(underline_style)
             if underline_color is not None:
                 fmt.setUnderlineColor(underline_color)
-        if tooltip_parts:
-            fmt.setToolTip("　|　".join(tooltip_parts))
 
     # ----------------------------------------------------------- context menu
 
