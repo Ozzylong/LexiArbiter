@@ -138,19 +138,29 @@ def detect_same_group_conflicts(
         points.add(a.end)
     sorted_points = sorted(points)
 
+    # 掃描線：依起點分桶，逐段維護「涵蓋目前區段」的標註索引。
+    # 編輯器每次重繪都會呼叫，不能對每段都掃過全部標註（數千筆時太慢）。
+    starts: dict[int, list[int]] = {}
+    for idx, a in enumerate(annotations):
+        if a.start < a.end:
+            starts.setdefault(a.start, []).append(idx)
+
     out: list[tuple[int, int, str, list[str]]] = []
+    active: list[int] = []
     for i in range(len(sorted_points) - 1):
         s, e = sorted_points[i], sorted_points[i + 1]
-        if s >= e:
-            continue
+        if s in starts:
+            active.extend(starts[s])
+            active.sort()  # 維持原始標註順序，label 先後才與舊行為一致
+        # 端點都是 boundary point，end > s 即代表涵蓋整段 [s, e)
+        active = [idx for idx in active if annotations[idx].end > s]
         # 每個 group 在此段收集所有看過的 label_id（順序、去重）。
         seen: dict[str, list[str]] = {}
-        for a in annotations:
-            if a.start <= s and e <= a.end:
-                for gid, lid in a.labels.items():
-                    lst = seen.setdefault(gid, [])
-                    if lid not in lst:
-                        lst.append(lid)
+        for idx in active:
+            for gid, lid in annotations[idx].labels.items():
+                lst = seen.setdefault(gid, [])
+                if lid not in lst:
+                    lst.append(lid)
         for gid, lids in seen.items():
             if len(lids) > 1:
                 out.append((s, e, gid, lids))

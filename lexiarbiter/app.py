@@ -707,9 +707,10 @@ class MainWindow(QMainWindow):
         self._update_actions()
         self._refresh_status()
 
-        # 偵測同群組跨標註衝突（舊版 apply_label bug 殘留 / 手改 .lexa 可能造成）。
-        # 不自動修改使用者資料，只提示位置以便手動清理；匯出時這些段會被切碎。
-        self._warn_if_group_conflicts(doc)
+        # 偵測未知標籤（他人自訂的 label）與同群組跨標註衝突（舊版 apply_label bug
+        # 殘留 / 手改或他人修改版程式產生的 .lexa 可能造成）。不自動修改使用者資料，
+        # 只提示；對應位置由編輯器標示，方便人工檢查與清理。
+        self._warn_if_data_issues(doc)
 
         # .txt 載入後彙整顯示偵測結果（反向驗證匯出 bug 的重要線索）。
         if txt_summary is not None:
@@ -717,32 +718,71 @@ class MainWindow(QMainWindow):
             if notable:
                 QMessageBox.information(self, "已匯入 .txt", notable)
 
-    def _warn_if_group_conflicts(self, doc: Document) -> None:
-        """掃描 doc 內同群組衝突段，若有則彈 warning 列前幾筆位置。"""
-        conflicts = detect_same_group_conflicts(doc.annotations)
-        if not conflicts:
-            return
-        lines: list[str] = []
-        for s, e, gid, lids in conflicts[:8]:
-            grp = self.mode.group(gid)
-            gname = grp.name if grp else gid
-            lnames = []
-            for lid in lids:
-                lb = grp.label(lid) if grp else None
-                lnames.append(lb.name if lb else lid)
-            preview = doc.text[s:min(s + 15, e)].replace("\r", " ").replace("\n", " ")
-            lines.append(
-                f"  · 段 {s}-{e}「{preview}…」群組「{gname}」：{' / '.join(lnames)}"
+    def _warn_if_data_issues(self, doc: Document) -> None:
+        """掃描 doc 內的未知標籤與同群組衝突段，若有則彈 warning 列出摘要。
+
+        只提示、不擋開檔；問題位置已由編輯器標示（未知標籤：灰底＋灰色點線；
+        衝突：紅色波浪底線），滑鼠移到標示處可查看細節。
+        """
+        sections: list[str] = []
+
+        # 1) 未知標籤：目前模式未定義的 (group, label)
+        unknown: dict[tuple[str, str], int] = {}
+        unknown_anns = 0
+        for ann in doc.annotations:
+            found = False
+            for gid, lid in ann.labels.items():
+                if self.mode.label(gid, lid) is None:
+                    unknown[(gid, lid)] = unknown.get((gid, lid), 0) + 1
+                    found = True
+            unknown_anns += found
+        if unknown:
+            lines: list[str] = []
+            ranked = sorted(unknown.items(), key=lambda kv: -kv[1])
+            for (gid, lid), n in ranked[:8]:
+                grp = self.mode.group(gid)
+                lines.append(f"  · {grp.name if grp else gid}={lid} × {n}")
+            if len(ranked) > 8:
+                lines.append(f"  （其餘 {len(ranked) - 8} 種已略過）")
+            sections.append(
+                f"■ 未知標籤（灰底＋灰色點狀底線）：{unknown_anns} 筆標註含目前模式"
+                f"「{self.mode.name}」未定義的標籤。\n"
+                + "\n".join(lines)
             )
+
+        # 2) 同群組衝突段
+        conflicts = detect_same_group_conflicts(doc.annotations)
+        if conflicts:
+            lines = []
+            for s, e, gid, lids in conflicts[:8]:
+                grp = self.mode.group(gid)
+                gname = grp.name if grp else gid
+                lnames = []
+                for lid in lids:
+                    lb = grp.label(lid) if grp else None
+                    lnames.append(lb.name if lb else lid)
+                preview = doc.text[s:min(s + 15, e)].replace("\r", " ").replace("\n", " ")
+                lines.append(
+                    f"  · 段 {s}-{e}「{preview}…」群組「{gname}」：{' / '.join(lnames)}"
+                )
+            if len(conflicts) > 8:
+                lines.append(f"  （其餘 {len(conflicts) - 8} 筆已略過）")
+            sections.append(
+                f"■ 同群組衝突（紅色波浪底線）：{len(conflicts)} 個段落"
+                "（同一字元範圍內、同群組出現多個 label）。\n"
+                "匯出 .txt 時這些段會被切碎成非預期的小段，建議用「標註選單 → 清除『群組』於選取段」"
+                "清掉重複的範圍後重新標註。\n"
+                + "\n".join(lines)
+            )
+
+        if not sections:
+            return
         msg = (
-            f"偵測到 {len(conflicts)} 個同群組衝突段落（同一字元範圍內、同群組出現多個 label）。\n"
-            "匯出 .txt 時這些段會被切碎成非預期的小段，建議用「標註選單 → 清除『群組』於選取段」"
-            "清掉重複的範圍後重新標註。\n\n"
-            + "\n".join(lines)
+            "此檔案的標註資料有以下問題，對應位置已在編輯器中標示"
+            "（滑鼠移到標示處可查看細節）：\n\n"
+            + "\n\n".join(sections)
         )
-        if len(conflicts) > 8:
-            msg += f"\n（其餘 {len(conflicts) - 8} 筆已略過）"
-        QMessageBox.warning(self, "標註資料偵測到衝突", msg)
+        QMessageBox.warning(self, "標註資料檢查", msg)
 
     def action_save(self) -> bool:
         if self.doc is None:

@@ -19,15 +19,15 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
-from PySide6.QtCore import Qt, QPoint, QRectF, Signal
+from PySide6.QtCore import Qt, QEvent, QPoint, QRectF, Signal
 from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QKeySequence, QShortcut, QTextCharFormat,
     QTextBlockFormat, QTextCursor, QFont, QPalette, QPainter, QPainterPath,
 )
-from PySide6.QtWidgets import QMenu, QTextEdit
+from PySide6.QtWidgets import QMenu, QTextEdit, QToolTip
 
 from ..core.config import AnnotationMode, UserPreferences, default_ui_font
-from ..core.models import Annotation, Document
+from ..core.models import Annotation, Document, detect_same_group_conflicts
 
 
 class _OffsetMap:
@@ -152,6 +152,8 @@ class AnnotationEditor(QTextEdit):
         self._left_drag_active: bool = False
         self._expl_highlight: Optional[tuple[int, int, str]] = None
         self._pending_term_highlight: Optional[tuple[int, int, str]] = None
+        # 最近一次重繪時偵測到的同群組衝突段（storage offset），供標示與滑鼠提示使用
+        self._conflicts: list[tuple[int, int, str, list[str]]] = []
 
         # 系統深 / 淺色主題切換時自動重繪。Qt 6.5+ 才有此 signal，
         # 舊版直接 fallback 到「重啟程式才生效」。
@@ -372,9 +374,8 @@ class AnnotationEditor(QTextEdit):
                 sel.format = fmt
                 selections.append(sel)
                 
-            # 全部 label 都不認得的標註先畫、墊在最底層，避免其淡灰底色蓋過重疊的正常標註
-            unknown_only = [a for a in self._doc.annotations
-                            if a.labels and not self._has_known_label(a)]
+            # 全部 label 都不認得的標註先畫、墊在最底層，避免其灰底蓋過重疊的正常標註
+            unknown_only = [a for a in self._doc.annotations if self._is_unknown_only(a)]
             unknown_ids = {a.id for a in unknown_only}
             ordered = unknown_only + [a for a in self._doc.annotations
                                       if a.id not in unknown_ids]
@@ -391,21 +392,87 @@ class AnnotationEditor(QTextEdit):
                 self._apply_format_for_labels(fmt, ann)
                 sel.format = fmt
                 selections.append(sel)
+
+            # 同群組衝突段：紅色波浪底線疊在最上層，只改底線、不動底色，
+            # 讓人工檢查看得到衝突位置，同時保留底下標註原本的顏色
+            self._conflicts = detect_same_group_conflicts(self._doc.annotations)
+            conflict_color = QColor("#EF5350") if _is_dark_palette(self) else QColor("#D32F2F")
+            for s, e, _gid, _lids in self._conflicts:
+                sel = QTextEdit.ExtraSelection()
+                cursor = self.textCursor()
+                cursor.setPosition(self._omap.to_display(s))
+                cursor.setPosition(self._omap.to_display(e), QTextCursor.KeepAnchor)
+                sel.cursor = cursor
+                fmt = QTextCharFormat()
+                fmt.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+                fmt.setUnderlineColor(conflict_color)
+                sel.format = fmt
+                selections.append(sel)
             self.setExtraSelections(selections)
         except Exception:
             # 高亮渲染失敗時清空顯示，避免整個 UI 崩潰
             log.error("refresh_highlights 發生例外，已清空高亮", exc_info=True)
+            self._conflicts = []
             self.setExtraSelections([])
 
-    def _has_known_label(self, ann: Annotation) -> bool:
-        """標註中是否至少有一個 label 是目前模式認得的。"""
+    # ------------------------------------------- 未知標籤 / 衝突（資料問題）標示
+
+    def _unknown_labels(self, ann: Annotation) -> list[tuple[str, str]]:
+        """標註中目前模式未定義的 (group_id, label_id)，例如他人自訂的 label。"""
         if self._mode is None:
-            return False
-        for g in self._mode.groups:
-            lid = ann.labels.get(g.id)
-            if lid and g.label(lid) is not None:
+            return list(ann.labels.items())
+        return [(gid, lid) for gid, lid in ann.labels.items()
+                if self._mode.label(gid, lid) is None]
+
+    def _is_unknown_only(self, ann: Annotation) -> bool:
+        """標註有 label，但沒有任何一個是目前模式認得的。"""
+        return bool(ann.labels) and len(self._unknown_labels(ann)) == len(ann.labels)
+
+    @staticmethod
+    def _unknown_marker_colors(dark: bool) -> tuple[QColor, QColor]:
+        """未知標籤標示用的 (灰底, 灰色點線) 顏色。
+
+        依主題調整：深色底疊白、淺色底疊黑，兩種主題都看得出「這裡有東西」，
+        但無彩度，不會被誤認為正常的彩色標註。
+        """
+        if dark:
+            return QColor(255, 255, 255, 40), QColor("#9E9E9E")
+        return QColor(0, 0, 0, 22), QColor("#757575")
+
+    def _problem_tooltip(self, viewport_pos: QPoint) -> str:
+        """滑鼠所在位置的資料問題說明（未知標籤、同群組衝突）；無問題回傳空字串。"""
+        if self._doc is None or self._omap is None or self._mode is None:
+            return ""
+        d_pos = self.cursorForPosition(viewport_pos).position()
+        pos = self._omap.to_storage(d_pos)
+        lines: list[str] = []
+        for ann in self._doc.annotations_at(pos):
+            unknown = self._unknown_labels(ann)
+            if unknown:
+                parts = []
+                for gid, lid in unknown:
+                    grp = self._mode.group(gid)
+                    parts.append(f"{grp.name if grp else gid}={lid}")
+                lines.append("未知標籤：" + "、".join(parts))
+        for s, e, gid, lids in self._conflicts:
+            if s <= pos < e:
+                grp = self._mode.group(gid)
+                names = []
+                for lid in lids:
+                    lb = self._mode.label(gid, lid)
+                    names.append(lb.name if lb else lid)
+                lines.append(f"同群組衝突：「{grp.name if grp else gid}」同時標為 "
+                             + " / ".join(names))
+        return "\n".join(dict.fromkeys(lines))  # 去重並保留順序
+
+    def viewportEvent(self, ev):
+        # ExtraSelection 上的 toolTip 不會被 QTextEdit 顯示，資料問題的說明在此自行處理
+        if ev.type() == QEvent.ToolTip:
+            tip = self._problem_tooltip(ev.pos())
+            if tip:
+                QToolTip.showText(ev.globalPos(), tip, self.viewport())
                 return True
-        return False
+        return super().viewportEvent(ev)
 
     def _apply_format_for_labels(self, fmt: QTextCharFormat, ann: Annotation):
         """First group with a non-null color drives the background.
@@ -451,18 +518,17 @@ class AnnotationEditor(QTextEdit):
                 underline_style = styles[idx % len(styles)]
                 underline_color = underline_default
 
-        if bg_color is None and ann.labels and not tooltip_parts:
-            # 全部 label 都不認得（如他人自訂的 label）：中性灰底 + 灰色點狀底線、不改文字色。
-            # 依主題調整：深色底疊白、淺色底疊黑，兩種主題都看得出「這裡有東西」，
-            # 但無彩度，不會被誤認為正常的彩色標註
-            if dark:
-                fmt.setBackground(QColor(255, 255, 255, 40))
-                fmt.setUnderlineColor(QColor("#9E9E9E"))
-            else:
-                fmt.setBackground(QColor(0, 0, 0, 22))
-                fmt.setUnderlineColor(QColor("#757575"))
+        unknown_bg, unknown_line = self._unknown_marker_colors(dark)
+        if self._is_unknown_only(ann):
+            # 全部 label 都不認得（如他人自訂的 label）：中性灰底 + 灰色點狀底線、不改文字色
+            fmt.setBackground(unknown_bg)
             fmt.setUnderlineStyle(QTextCharFormat.DotLine)
+            fmt.setUnderlineColor(unknown_line)
             return
+        if underline_style == QTextCharFormat.NoUnderline and self._unknown_labels(ann):
+            # 部分 label 不認得：底色照認得的 label 顯示，另加灰色點狀底線提示還有未知標籤
+            underline_style = QTextCharFormat.DotLine
+            underline_color = unknown_line
 
         if bg_color is None:
             # 無主背景色時：淡黃後備
