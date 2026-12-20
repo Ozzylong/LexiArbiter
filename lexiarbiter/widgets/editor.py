@@ -452,9 +452,16 @@ class AnnotationEditor(QTextEdit):
                 underline_color = underline_default
 
         if bg_color is None and ann.labels and not tooltip_parts:
-            # 全部 label 都不認得（如他人自訂的 label）：半透明淡灰底、不改文字色，
-            # 深淺色主題下都只是輕微色差，不搶正常標註的視覺
-            fmt.setBackground(QColor(128, 128, 128, 45))
+            # 全部 label 都不認得（如他人自訂的 label）：中性灰底 + 灰色點狀底線、不改文字色。
+            # 依主題調整：深色底疊白、淺色底疊黑，兩種主題都看得出「這裡有東西」，
+            # 但無彩度，不會被誤認為正常的彩色標註
+            if dark:
+                fmt.setBackground(QColor(255, 255, 255, 40))
+                fmt.setUnderlineColor(QColor("#9E9E9E"))
+            else:
+                fmt.setBackground(QColor(0, 0, 0, 22))
+                fmt.setUnderlineColor(QColor("#757575"))
+            fmt.setUnderlineStyle(QTextCharFormat.DotLine)
             return
 
         if bg_color is None:
