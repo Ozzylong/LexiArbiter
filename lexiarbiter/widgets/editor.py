@@ -35,7 +35,7 @@ class _OffsetMap:
 
     storage：Python 字串索引（code point），保留原始 \\r\\n。
     display：Qt 游標位置（UTF-16 code unit），\\r\\n 正規化為 \\n。
-    BMP 以外的字元（如 🔸、CJK 擴充 B 區罕用字）在 Qt 佔 2 個單位，
+    BMP 以外的字元（如 emoji、CJK 擴充 B 區罕用字）在 Qt 佔 2 個單位，
     在 Python 只佔 1 個，必須在此換算，否則其後的標註位置會整體偏移。
     """
 
@@ -372,7 +372,13 @@ class AnnotationEditor(QTextEdit):
                 sel.format = fmt
                 selections.append(sel)
                 
-            for ann in self._doc.annotations:
+            # 全部 label 都不認得的標註先畫、墊在最底層，避免其淡灰底色蓋過重疊的正常標註
+            unknown_only = [a for a in self._doc.annotations
+                            if a.labels and not self._has_known_label(a)]
+            unknown_ids = {a.id for a in unknown_only}
+            ordered = unknown_only + [a for a in self._doc.annotations
+                                      if a.id not in unknown_ids]
+            for ann in ordered:
                 sel = QTextEdit.ExtraSelection()
                 cursor = self.textCursor()
                 d_start = self._omap.to_display(ann.start)
@@ -390,6 +396,16 @@ class AnnotationEditor(QTextEdit):
             # 高亮渲染失敗時清空顯示，避免整個 UI 崩潰
             log.error("refresh_highlights 發生例外，已清空高亮", exc_info=True)
             self.setExtraSelections([])
+
+    def _has_known_label(self, ann: Annotation) -> bool:
+        """標註中是否至少有一個 label 是目前模式認得的。"""
+        if self._mode is None:
+            return False
+        for g in self._mode.groups:
+            lid = ann.labels.get(g.id)
+            if lid and g.label(lid) is not None:
+                return True
+        return False
 
     def _apply_format_for_labels(self, fmt: QTextCharFormat, ann: Annotation):
         """First group with a non-null color drives the background.
@@ -434,6 +450,12 @@ class AnnotationEditor(QTextEdit):
                 ]
                 underline_style = styles[idx % len(styles)]
                 underline_color = underline_default
+
+        if bg_color is None and ann.labels and not tooltip_parts:
+            # 全部 label 都不認得（如他人自訂的 label）：半透明淡灰底、不改文字色，
+            # 深淺色主題下都只是輕微色差，不搶正常標註的視覺
+            fmt.setBackground(QColor(128, 128, 128, 45))
+            return
 
         if bg_color is None:
             # 無主背景色時：淡黃後備

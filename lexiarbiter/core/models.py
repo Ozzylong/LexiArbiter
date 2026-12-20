@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from typing import Optional
 
 
@@ -25,6 +25,8 @@ class Annotation:
     explanation_start: Optional[int] = None
     explanation_end: Optional[int] = None
     broader_concept_id: Optional[str] = None
+    # 本程式不認得的欄位（例如他人修改版程式自訂的欄位），原樣保留、存檔時寫回
+    extra: dict = field(default_factory=dict)
 
     def overlaps(self, other: "Annotation") -> bool:
         return not (self.end <= other.start or other.end <= self.start)
@@ -33,7 +35,11 @@ class Annotation:
         return self.start <= pos < self.end
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        extra = data.pop("extra")
+        for k, v in extra.items():
+            data.setdefault(k, v)  # 已知欄位優先，不被 extra 覆蓋
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Annotation":
@@ -46,8 +52,15 @@ class Annotation:
             concept_id=data.get("concept_id"),
             explanation_start=data.get("explanation_start"),
             explanation_end=data.get("explanation_end"),
-            broader_concept_id=data.get("broader_concept_id")
+            broader_concept_id=data.get("broader_concept_id"),
+            extra={k: v for k, v in data.items() if k not in _ANNOTATION_KNOWN_KEYS},
         )
+
+
+# Annotation 自身的欄位名稱（extra 除外），用來分辨 .lexa 中不認得的欄位
+_ANNOTATION_KNOWN_KEYS = frozenset(
+    f.name for f in fields(Annotation) if f.name != "extra"
+)
 
 
 @dataclass
@@ -62,6 +75,8 @@ class Document:
     concepts: dict[str, str] = field(default_factory=dict)  # 新增：全域概念池 {concept_id: concept_name}
     file_path: Optional[str] = None  # path of the loaded .json or .lexa
     dirty: bool = False
+    # .lexa 頂層中本程式不認得的欄位，原樣保留、存檔時寫回
+    extra: dict = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Annotation management
