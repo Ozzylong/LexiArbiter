@@ -5,9 +5,11 @@ endings, exactly as it appears in the source JSON), because that is what gets
 serialised into ``.lexa`` / ``.txt`` output and what the user's MTL pipeline
 preprocesses later.
 
-For *display*, ``\\r\\n`` is normalised to ``\\n`` so Qt renders nicely. We
-maintain two-way maps between the two coordinate systems so annotation offsets
-always refer to the original (storage) text.
+For *display*, ``\\r\\n`` is normalised to ``\\n`` so Qt renders nicely. Qt
+cursor positions also count UTF-16 code units (non-BMP characters take two),
+while storage offsets are Python code points. We maintain two-way maps between
+the two coordinate systems so annotation offsets always refer to the original
+(storage) text.
 """
 
 from __future__ import annotations
@@ -29,8 +31,13 @@ from ..core.models import Annotation, Document
 
 
 class _OffsetMap:
-    """Bidirectional map between storage offsets (with \\r\\n) and display
-    offsets (with \\n)."""
+    """Bidirectional map between storage offsets and display offsets.
+
+    storage：Python 字串索引（code point），保留原始 \\r\\n。
+    display：Qt 游標位置（UTF-16 code unit），\\r\\n 正規化為 \\n。
+    BMP 以外的字元（如 🔸、CJK 擴充 B 區罕用字）在 Qt 佔 2 個單位，
+    在 Python 只佔 1 個，必須在此換算，否則其後的標註位置會整體偏移。
+    """
 
     def __init__(self, raw: str):
         # Walk through `raw` and build a mapping.
@@ -47,6 +54,13 @@ class _OffsetMap:
                 self.display_to_storage.append(i + 1)  # display position d -> storage \n
                 d += 1
                 i += 2
+            elif ord(ch) > 0xFFFF:
+                # Qt 以 surrogate pair 表示：佔 display d、d+1 兩個位置。
+                # d+1（pair 中間）游標正常不會停留，保守對回同一字元開頭。
+                self.display_to_storage.append(i)
+                self.display_to_storage.append(i)
+                d += 2
+                i += 1
             else:
                 self.display_to_storage.append(i)
                 d += 1
