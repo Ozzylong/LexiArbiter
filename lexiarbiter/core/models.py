@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from typing import Optional
 
 
@@ -25,6 +25,8 @@ class Annotation:
     explanation_start: Optional[int] = None
     explanation_end: Optional[int] = None
     broader_concept_id: Optional[str] = None
+    # 本程式不認得的欄位（例如他人修改版程式自訂的欄位），原樣保留、存檔時寫回
+    extra: dict = field(default_factory=dict)
 
     def overlaps(self, other: "Annotation") -> bool:
         return not (self.end <= other.start or other.end <= self.start)
@@ -33,7 +35,11 @@ class Annotation:
         return self.start <= pos < self.end
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        extra = data.pop("extra")
+        for k, v in extra.items():
+            data.setdefault(k, v)  # 已知欄位優先，不被 extra 覆蓋
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Annotation":
@@ -46,8 +52,15 @@ class Annotation:
             concept_id=data.get("concept_id"),
             explanation_start=data.get("explanation_start"),
             explanation_end=data.get("explanation_end"),
-            broader_concept_id=data.get("broader_concept_id")
+            broader_concept_id=data.get("broader_concept_id"),
+            extra={k: v for k, v in data.items() if k not in _ANNOTATION_KNOWN_KEYS},
         )
+
+
+# Annotation 自身的欄位名稱（extra 除外），用來分辨 .lexa 中不認得的欄位
+_ANNOTATION_KNOWN_KEYS = frozenset(
+    f.name for f in fields(Annotation) if f.name != "extra"
+)
 
 
 @dataclass
@@ -62,6 +75,8 @@ class Document:
     concepts: dict[str, str] = field(default_factory=dict)  # 新增：全域概念池 {concept_id: concept_name}
     file_path: Optional[str] = None  # path of the loaded .json or .lexa
     dirty: bool = False
+    # .lexa 頂層中本程式不認得的欄位，原樣保留、存檔時寫回
+    extra: dict = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Annotation management
@@ -123,19 +138,29 @@ def detect_same_group_conflicts(
         points.add(a.end)
     sorted_points = sorted(points)
 
+    # 掃描線：依起點分桶，逐段維護「涵蓋目前區段」的標註索引。
+    # 編輯器每次重繪都會呼叫，不能對每段都掃過全部標註（數千筆時太慢）。
+    starts: dict[int, list[int]] = {}
+    for idx, a in enumerate(annotations):
+        if a.start < a.end:
+            starts.setdefault(a.start, []).append(idx)
+
     out: list[tuple[int, int, str, list[str]]] = []
+    active: list[int] = []
     for i in range(len(sorted_points) - 1):
         s, e = sorted_points[i], sorted_points[i + 1]
-        if s >= e:
-            continue
+        if s in starts:
+            active.extend(starts[s])
+            active.sort()  # 維持原始標註順序，label 先後才與舊行為一致
+        # 端點都是 boundary point，end > s 即代表涵蓋整段 [s, e)
+        active = [idx for idx in active if annotations[idx].end > s]
         # 每個 group 在此段收集所有看過的 label_id（順序、去重）。
         seen: dict[str, list[str]] = {}
-        for a in annotations:
-            if a.start <= s and e <= a.end:
-                for gid, lid in a.labels.items():
-                    lst = seen.setdefault(gid, [])
-                    if lid not in lst:
-                        lst.append(lid)
+        for idx in active:
+            for gid, lid in annotations[idx].labels.items():
+                lst = seen.setdefault(gid, [])
+                if lid not in lst:
+                    lst.append(lid)
         for gid, lids in seen.items():
             if len(lids) > 1:
                 out.append((s, e, gid, lids))

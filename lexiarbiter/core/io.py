@@ -35,6 +35,11 @@ log = logging.getLogger(__name__)
 
 LEXA_VERSION = 1
 
+# save_lexa 寫出的頂層欄位；其餘欄位載入時存進 Document.extra 原樣保留
+_LEXA_KNOWN_KEYS = frozenset(
+    {"format", "version", "schema", "source", "concepts", "text", "annotations"}
+)
+
 
 # ---------------------------------------------------------------------------
 # Loaders
@@ -95,6 +100,7 @@ def load_lexa(path: Path | str) -> Document:
         concepts=data.get("concepts", {}),  # 新增：讀取概念池
         file_path=str(path),
         dirty=False,
+        extra={k: v for k, v in data.items() if k not in _LEXA_KNOWN_KEYS},
     )
 
 
@@ -154,7 +160,7 @@ def load_docx(path: Path | str):
             # 2. 針對未套用清單樣式、但手動點擊了「項目符號」的段落
             elif block._p.pPr is not None and block._p.pPr.numPr is not None:
                 if style_name not in ['Normal', '內文', 'Normal (Web)']:
-                    prefix = "🔸 "
+                    prefix = "◇ "
                     
             # 3. 將自動計算的縮排、標題前綴與文字結合
             text_parts.append(indent_spaces + prefix + text)
@@ -269,6 +275,8 @@ def save_lexa(doc: Document, path: Path | str, schema: AnnotationMode,
         "text": doc.text,
         "annotations": [a.to_dict() for a in doc.sorted_annotations()],
     }
+    for k, v in doc.extra.items():
+        payload.setdefault(k, v)  # 已知欄位優先，不被 extra 覆蓋
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
